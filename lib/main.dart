@@ -20,7 +20,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   double _uploadRate = 0;
   int _latency = 0;
   String _status = "Pronto para iniciar";
-  double _progress = 0; // 0.0 a 100.0
+  double _progress = 0; // 0.0 a 100.0 para exibição
   bool _isTesting = false;
 
   Future<void> _runTest() async {
@@ -33,37 +33,65 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _progress = 0;
     });
 
-    // 1. Executa Ping (Mantido pq funcionou bem)
+    // 1. Executa Ping
     try {
       final latencyResult = await _service.testLatency();
       setState(() {
         _latency = latencyResult;
-        _status = "Iniciando Fast.com...";
+        _status = "Iniciando Download (Cloudflare)...";
       });
     } catch (e) {
       setState(() => _status = "Erro Latência: $e");
     }
 
-    // 2. Executa Speed Test (Nova Biblioteca)
-    _service.startFastSpeedTest(
-      onProgress: (percent, currentSpeed, isDownload) {
+    // 2. Executa Download (Custom Engine Multi-Thread)
+    await _service.startCustomDownloadTest(
+      onProgress: (mbps, percent) {
         setState(() {
-          _progress = percent; // A lib já manda de 0 a 100
-
-          if (isDownload) {
-            _status = "Testando Download...";
-            _downloadRate = currentSpeed;
-          } else {
-            _status = "Testando Upload...";
-            _uploadRate = currentSpeed;
-            // Mantém o valor final do download visível enquanto testa upload
-          }
+          _downloadRate = mbps;
+          _progress = percent * 100; // Converte 0.0-1.0 para 0-100
+          _status = "Baixando: ${(_progress).toStringAsFixed(0)}%";
         });
       },
-      onCompleted: (download, upload) {
+      onDone: (finalMbps) async {
         setState(() {
-          _downloadRate = download;
-          _uploadRate = upload;
+          _downloadRate = finalMbps;
+          _status = "Preparando Upload...";
+          _progress = 0;
+        });
+
+        // Pequena pausa para a UI respirar e o usuário notar a mudança de fase
+        await Future.delayed(const Duration(milliseconds: 500));
+
+        // Inicia a fase 3
+        _runUploadPhase();
+      },
+      onError: (msg) {
+        setState(() {
+          _status = "Erro Download: $msg";
+          _isTesting = false;
+        });
+      },
+    );
+  }
+
+  void _runUploadPhase() {
+    setState(() {
+      _status = "Iniciando Upload...";
+    });
+
+    // 3. Executa Upload (Custom Engine Multi-Thread)
+    _service.startCustomUploadTest(
+      onProgress: (mbps, percent) {
+        setState(() {
+          _uploadRate = mbps;
+          _progress = percent * 100;
+          _status = "Enviando: ${(_progress).toStringAsFixed(0)}%";
+        });
+      },
+      onDone: (finalMbps) {
+        setState(() {
+          _uploadRate = finalMbps;
           _status = "Diagnóstico Completo";
           _isTesting = false;
           _progress = 100;
@@ -71,13 +99,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       },
       onError: (msg) {
         setState(() {
-          _status = "Erro: $msg";
-          _isTesting = false;
-        });
-      },
-      onCancel: () {
-        setState(() {
-          _status = "Teste Cancelado";
+          _status = "Erro Upload: $msg";
           _isTesting = false;
         });
       },
@@ -89,8 +111,9 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     return Scaffold(
       backgroundColor: Colors.grey[100],
       appBar: AppBar(
-        title: const Text("Diagnóstico de Rede - Fast.com"),
-        backgroundColor: Colors.green[700], // Cor do Fast.com (aprox)
+        // Atualizei o título para refletir a tecnologia real
+        title: const Text("Diagnóstico de Rede - Cloudflare"),
+        backgroundColor: Colors.blueAccent,
       ),
       body: Padding(
         padding: const EdgeInsets.all(20.0),
@@ -107,7 +130,8 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                 child: Column(
                   children: [
                     if (_isTesting)
-                      const Icon(Icons.speed, size: 60, color: Colors.green)
+                      const Icon(Icons.speed,
+                          size: 60, color: Colors.blueAccent)
                     else
                       Icon(Icons.check_circle_outline,
                           size: 60, color: Colors.grey[400]),
@@ -125,9 +149,11 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                     LinearProgressIndicator(
                       value: _isTesting
                           ? (_progress / 100)
-                          : 0, // Converte 0-100 para 0.0-1.0
+                          : 0, // UI espera 0.0 a 1.0
                       backgroundColor: Colors.grey[200],
-                      color: Colors.green,
+                      color: _status.contains("Enviando")
+                          ? Colors.orange
+                          : Colors.green, // Muda cor no upload
                       minHeight: 10,
                     ),
                     const SizedBox(height: 5),
@@ -169,7 +195,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
               child: ElevatedButton(
                 onPressed: _isTesting ? null : _runTest,
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.green[700],
+                  backgroundColor: Colors.blueAccent,
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10)),
                 ),
