@@ -23,7 +23,51 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   double _progress = 0; // 0.0 a 100.0
   bool _isTesting = false;
 
+  // Estado da Conexão
+  String _connectionName = "Verificando...";
+  IconData _connectionIcon = Icons.help_outline;
+  Color _connectionColor = Colors.grey;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkConnectionType(); // Verifica ao abrir a tela
+  }
+
+  Future<void> _checkConnectionType() async {
+    final result = await _service.getConnectionType();
+    setState(() {
+      _connectionName = result['type'];
+
+      // Mapeia o código interno para ícones do Flutter
+      switch (result['icon']) {
+        case 0: // Ethernet
+          _connectionIcon = Icons.settings_ethernet;
+          _connectionColor = Colors.blue[800]!;
+          break;
+        case 1: // Wifi
+          _connectionIcon = Icons.wifi;
+          _connectionColor = Colors.blueAccent;
+          break;
+        case 2: // Mobile
+          _connectionIcon = Icons.signal_cellular_alt;
+          _connectionColor = Colors.orange;
+          break;
+        case 3: // None
+          _connectionIcon = Icons.signal_wifi_off;
+          _connectionColor = Colors.red;
+          break;
+        default:
+          _connectionIcon = Icons.help_outline;
+          _connectionColor = Colors.grey;
+      }
+    });
+  }
+
   Future<void> _runTest() async {
+    // Revalida a conexão antes de começar para ter certeza
+    await _checkConnectionType();
+
     setState(() {
       _isTesting = true;
       _status = "Verificando Latência...";
@@ -33,37 +77,61 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _progress = 0;
     });
 
-    // 1. Executa Ping (Mantido pq funcionou bem)
+    // 1. Executa Ping
     try {
       final latencyResult = await _service.testLatency();
       setState(() {
         _latency = latencyResult;
-        _status = "Iniciando Fast.com...";
+        _status = "Iniciando Download (Cloudflare)...";
       });
     } catch (e) {
       setState(() => _status = "Erro Latência: $e");
     }
 
-    // 2. Executa Speed Test (Nova Biblioteca)
-    _service.startFastSpeedTest(
-      onProgress: (percent, currentSpeed, isDownload) {
+    // 2. Executa Download
+    await _service.startCustomDownloadTest(
+      onProgress: (mbps, percent) {
         setState(() {
-          _progress = percent; // A lib já manda de 0 a 100
-
-          if (isDownload) {
-            _status = "Testando Download...";
-            _downloadRate = currentSpeed;
-          } else {
-            _status = "Testando Upload...";
-            _uploadRate = currentSpeed;
-            // Mantém o valor final do download visível enquanto testa upload
-          }
+          _downloadRate = mbps;
+          _progress = percent * 100;
+          _status = "Baixando: ${(_progress).toStringAsFixed(0)}%";
         });
       },
-      onCompleted: (download, upload) {
+      onDone: (finalMbps) async {
         setState(() {
-          _downloadRate = download;
-          _uploadRate = upload;
+          _downloadRate = finalMbps;
+          _status = "Preparando Upload...";
+          _progress = 0;
+        });
+        await Future.delayed(const Duration(milliseconds: 500));
+        _runUploadPhase();
+      },
+      onError: (msg) {
+        setState(() {
+          _status = "Erro Download: $msg";
+          _isTesting = false;
+        });
+      },
+    );
+  }
+
+  void _runUploadPhase() {
+    setState(() {
+      _status = "Iniciando Upload...";
+    });
+
+    // 3. Executa Upload
+    _service.startCustomUploadTest(
+      onProgress: (mbps, percent) {
+        setState(() {
+          _uploadRate = mbps;
+          _progress = percent * 100;
+          _status = "Enviando: ${(_progress).toStringAsFixed(0)}%";
+        });
+      },
+      onDone: (finalMbps) {
+        setState(() {
+          _uploadRate = finalMbps;
           _status = "Diagnóstico Completo";
           _isTesting = false;
           _progress = 100;
@@ -71,13 +139,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       },
       onError: (msg) {
         setState(() {
-          _status = "Erro: $msg";
-          _isTesting = false;
-        });
-      },
-      onCancel: () {
-        setState(() {
-          _status = "Teste Cancelado";
+          _status = "Erro Upload: $msg";
           _isTesting = false;
         });
       },
@@ -89,14 +151,14 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     return Scaffold(
       backgroundColor: Colors.grey[100],
       appBar: AppBar(
-        title: const Text("Diagnóstico de Rede - Fast.com"),
-        backgroundColor: Colors.green[700], // Cor do Fast.com (aprox)
+        title: const Text("Diagnóstico de Rede - Totem"),
+        backgroundColor: Colors.blueAccent,
       ),
       body: Padding(
         padding: const EdgeInsets.all(20.0),
         child: Column(
           children: [
-            // Card Principal (Status + Progresso)
+            // Card Principal
             Card(
               elevation: 4,
               shape: RoundedRectangleBorder(
@@ -107,7 +169,8 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                 child: Column(
                   children: [
                     if (_isTesting)
-                      const Icon(Icons.speed, size: 60, color: Colors.green)
+                      const Icon(Icons.speed,
+                          size: 60, color: Colors.blueAccent)
                     else
                       Icon(Icons.check_circle_outline,
                           size: 60, color: Colors.grey[400]),
@@ -119,15 +182,17 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                         style: const TextStyle(
                             fontSize: 18, fontWeight: FontWeight.bold)),
 
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 15),
+
+                    const SizedBox(height: 12),
 
                     // Barra de Progresso
                     LinearProgressIndicator(
-                      value: _isTesting
-                          ? (_progress / 100)
-                          : 0, // Converte 0-100 para 0.0-1.0
+                      value: _isTesting ? (_progress / 100) : 0,
                       backgroundColor: Colors.grey[200],
-                      color: Colors.green,
+                      color: _status.contains("Enviando")
+                          ? Colors.orange
+                          : Colors.green,
                       minHeight: 10,
                     ),
                     const SizedBox(height: 5),
@@ -137,6 +202,9 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                 ),
               ),
             ),
+            const SizedBox(height: 20),
+
+            _buildConnectionCard(),
             const SizedBox(height: 20),
 
             // Grid de Resultados
@@ -169,13 +237,65 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
               child: ElevatedButton(
                 onPressed: _isTesting ? null : _runTest,
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.green[700],
+                  backgroundColor: Colors.blueAccent,
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10)),
                 ),
                 child: const Text("INICIAR TESTE OFICIAL",
                     style: TextStyle(color: Colors.white, fontSize: 16)),
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildConnectionCard() {
+    return Card(
+      elevation: 3,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _connectionColor.withOpacity(0.12),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(_connectionIcon, color: _connectionColor, size: 22),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    "Conexão atual",
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.grey[600],
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _connectionName,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: _connectionColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              onPressed: _isTesting ? null : _checkConnectionType,
+              icon: Icon(Icons.refresh, color: Colors.grey[600]),
+              tooltip: "Atualizar conexão",
             ),
           ],
         ),
