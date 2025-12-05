@@ -1,0 +1,42 @@
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.buildDir = "../build"
+subprojects {
+    project.buildDir = "${rootProject.buildDir}/${project.name}"
+}
+subprojects {
+    project.evaluationDependsOn(":app")
+}
+
+tasks.register("clean", Delete) {
+    delete rootProject.buildDir
+}
+
+subprojects {
+    // Define a lógica de correção numa variável
+    def fixNamespace = {
+        if (project.hasProperty("android")) {
+            project.android {
+                if (namespace == null) {
+                    namespace project.group
+                }
+            }
+        }
+    }
+
+    // A MÁGICA: Verifica se o projeto já foi avaliado
+    if (project.state.executed) {
+        // Se já terminou, aplica a correção agora mesmo
+        fixNamespace()
+    } else {
+        // Se ainda não terminou, agenda para depois
+        project.afterEvaluate {
+            fixNamespace()
+        }
+    }
+}
