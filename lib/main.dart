@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:speed_test_poc/services/network_test_service_.dart';
+import 'package:speed_test_poc/services/network_test_service.dart';
 
 void main() {
   runApp(const MaterialApp(home: SpeedTestPage()));
@@ -15,12 +15,13 @@ class SpeedTestPage extends StatefulWidget {
 class _SpeedTestPageState extends State<SpeedTestPage> {
   final _service = NetworkTestService();
 
+  // Estado da Tela
   double _downloadRate = 0;
   double _uploadRate = 0;
   int _latency = 0;
   String _status = "Pronto para iniciar";
+  double _progress = 0; // 0.0 a 100.0
   bool _isTesting = false;
-  double _progress = 0;
 
   Future<void> _runTest() async {
     setState(() {
@@ -29,39 +30,44 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _downloadRate = 0;
       _uploadRate = 0;
       _latency = 0;
-      _progress = 0; // Reinicia barra de progresso
+      _progress = 0;
     });
 
-    // 1. Latência
+    // 1. Executa Ping (Mantido pq funcionou bem)
     try {
       final latencyResult = await _service.testLatency();
       setState(() {
         _latency = latencyResult;
-        _status = "Baixando (Cloudflare)...";
+        _status = "Iniciando Fast.com...";
       });
     } catch (e) {
       setState(() => _status = "Erro Latência: $e");
     }
 
-    // 2. Download Próprio (Custom Engine)
-    await _service.startCustomDownloadTest(
-      onProgress: (mbps, percent) {
+    // 2. Executa Speed Test (Nova Biblioteca)
+    _service.startFastSpeedTest(
+      onProgress: (percent, currentSpeed, isDownload) {
         setState(() {
-          _downloadRate = mbps; // Atualiza o numerozao
-          _progress =
-              percent; // Atualiza a barrinha (se tiver LinearProgressIndicator(value: _progress))
-          _status = "Baixando: ${(percent * 100).toStringAsFixed(0)}%";
+          _progress = percent; // A lib já manda de 0 a 100
+
+          if (isDownload) {
+            _status = "Testando Download...";
+            _downloadRate = currentSpeed;
+          } else {
+            _status = "Testando Upload...";
+            _uploadRate = currentSpeed;
+            // Mantém o valor final do download visível enquanto testa upload
+          }
         });
       },
-      onDone: (finalMbps) {
+      onCompleted: (download, upload) {
         setState(() {
-          _downloadRate = finalMbps;
-          _status = "Testando Upload (Simulado)...";
-          _progress = 0;
+          _downloadRate = download;
+          _uploadRate = upload;
+          _status = "Diagnóstico Completo";
+          _isTesting = false;
+          _progress = 100;
         });
-
-        // 3. Inicia Upload Simulado (Opcional)
-        _runUploadPhase();
       },
       onError: (msg) {
         setState(() {
@@ -69,29 +75,9 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
           _isTesting = false;
         });
       },
-    );
-  }
-
-  void _runUploadPhase() {
-    _service.startCustomUploadTest(
-      onProgress: (mbps, percent) {
+      onCancel: () {
         setState(() {
-          _uploadRate = mbps;
-          _progress = percent;
-          _status = "Enviando: ${(percent * 100).toStringAsFixed(0)}%";
-        });
-      },
-      onDone: (finalMbps) {
-        setState(() {
-          _uploadRate = finalMbps;
-          _status = "Diagnóstico Completo";
-          _isTesting = false;
-          _progress = 0;
-        });
-      },
-      onError: (msg) {
-        setState(() {
-          _status = "Erro Upload: $msg";
+          _status = "Teste Cancelado";
           _isTesting = false;
         });
       },
@@ -101,93 +87,139 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-        backgroundColor: Colors.grey[100],
-        appBar: AppBar(
-          title: const Text("Diagnóstico de Rede - Totem"),
-          backgroundColor: Colors.blueAccent,
-        ),
-        body: Padding(
-            padding: const EdgeInsets.all(20.0),
-            child: Column(
-              children: [
-                Card(
-                  elevation: 4,
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(20),
-                    child: Column(
-                      children: [
-                        const Icon(Icons.speed,
-                            size: 60, color: Colors.blueAccent),
-                        const SizedBox(height: 10),
-                        Text(_status,
-                            style: const TextStyle(
-                                fontSize: 18, fontWeight: FontWeight.bold)),
-                        if (_isTesting) ...[
-                          const SizedBox(height: 20),
-                          const LinearProgressIndicator(),
-                        ]
-                      ],
+      backgroundColor: Colors.grey[100],
+      appBar: AppBar(
+        title: const Text("Diagnóstico de Rede - Fast.com"),
+        backgroundColor: Colors.green[700], // Cor do Fast.com (aprox)
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(20.0),
+        child: Column(
+          children: [
+            // Card Principal (Status + Progresso)
+            Card(
+              elevation: 4,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(15)),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(25),
+                child: Column(
+                  children: [
+                    if (_isTesting)
+                      const Icon(Icons.speed, size: 60, color: Colors.green)
+                    else
+                      Icon(Icons.check_circle_outline,
+                          size: 60, color: Colors.grey[400]),
+
+                    const SizedBox(height: 15),
+
+                    Text(_status,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.bold)),
+
+                    const SizedBox(height: 20),
+
+                    // Barra de Progresso
+                    LinearProgressIndicator(
+                      value: _isTesting
+                          ? (_progress / 100)
+                          : 0, // Converte 0-100 para 0.0-1.0
+                      backgroundColor: Colors.grey[200],
+                      color: Colors.green,
+                      minHeight: 10,
                     ),
-                  ),
+                    const SizedBox(height: 5),
+                    Text("${_progress.toStringAsFixed(1)}%",
+                        style: TextStyle(color: Colors.grey[600])),
+                  ],
                 ),
-                const SizedBox(height: 20),
-                Expanded(
-                  child: GridView.count(
-                      crossAxisCount: 2,
-                      crossAxisSpacing: 10,
-                      mainAxisSpacing: 10,
-                      children: [
-                        _buildMetricCard(
-                            "Download",
-                            "${_downloadRate.toStringAsFixed(2)} Mbps",
-                            Icons.download,
-                            Colors.green),
-                        _buildMetricCard(
-                            "Upload",
-                            "${_uploadRate.toStringAsFixed(2)} Mbps",
-                            Icons.upload,
-                            Colors.orange),
-                        _buildMetricCard("Latência (Ping)", "$_latency ms",
-                            Icons.network_check, Colors.purple),
-                        _buildMetricCard(
-                            "Status VPN",
-                            _latency > 0 && _latency < 100
-                                ? "Estável"
-                                : "Instável",
-                            Icons.vpn_lock,
-                            Colors.blueGrey),
-                      ]),
+              ),
+            ),
+            const SizedBox(height: 20),
+
+            // Grid de Resultados
+            Expanded(
+              child: GridView.count(
+                crossAxisCount: 2,
+                crossAxisSpacing: 15,
+                mainAxisSpacing: 15,
+                childAspectRatio: 1.1,
+                children: [
+                  _buildMetricCard(
+                      "Download", _downloadRate, Icons.download, Colors.green),
+                  _buildMetricCard(
+                      "Upload", _uploadRate, Icons.upload, Colors.orange),
+                  _buildMetricInfo("Latência", "$_latency ms",
+                      Icons.network_check, Colors.purple),
+                  _buildMetricInfo(
+                      "VPN",
+                      _latency > 0 && _latency < 100 ? "Estável" : "Verificar",
+                      Icons.vpn_lock,
+                      Colors.blueGrey),
+                ],
+              ),
+            ),
+
+            // Botão
+            SizedBox(
+              width: double.infinity,
+              height: 55,
+              child: ElevatedButton(
+                onPressed: _isTesting ? null : _runTest,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.green[700],
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10)),
                 ),
-                SizedBox(
-                    width: double.infinity,
-                    height: 50,
-                    child: ElevatedButton(
-                      onPressed: _isTesting ? null : _runTest,
-                      style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.blueAccent),
-                      child: const Text("INICAR TESTE COMPLETO",
-                          style: TextStyle(color: Colors.white)),
-                    ))
-              ],
-            )));
+                child: const Text("INICIAR TESTE OFICIAL",
+                    style: TextStyle(color: Colors.white, fontSize: 16)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildMetricCard(
+      String title, double value, IconData icon, Color color) {
+    return Card(
+      elevation: 2,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 35, color: color),
+          const SizedBox(height: 8),
+          Text(title, style: TextStyle(color: Colors.grey[600], fontSize: 14)),
+          const SizedBox(height: 4),
+          Text("${value.toStringAsFixed(1)} Mbps",
+              style:
+                  const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMetricInfo(
       String title, String value, IconData icon, Color color) {
     return Card(
-        elevation: 2,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 40, color: color),
-            const SizedBox(height: 10),
-            Text(title, style: TextStyle(color: Colors.grey[600])),
-            const SizedBox(height: 5),
-            Text(value,
-                style:
-                    const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-          ],
-        ));
+      elevation: 2,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 35, color: color),
+          const SizedBox(height: 8),
+          Text(title, style: TextStyle(color: Colors.grey[600], fontSize: 14)),
+          const SizedBox(height: 4),
+          Text(value,
+              style:
+                  const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+        ],
+      ),
+    );
   }
 }
