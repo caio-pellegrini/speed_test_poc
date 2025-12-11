@@ -301,7 +301,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
             Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: _connectionColor.withOpacity(0.12),
+                color: _connectionColor.withValues(alpha: 0.12),
                 shape: BoxShape.circle,
               ),
               child: Icon(_connectionIcon, color: _connectionColor, size: 22),

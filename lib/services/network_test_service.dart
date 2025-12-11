@@ -155,7 +155,7 @@ class NetworkTestService {
     }
   }
 
-  // --- 3. UPLOAD ENGINE (MULTI-THREAD) ---
+  // --- 3. UPLOAD ENGINE (DURAÇÃO FIXA, CONEXÕES DINÂMICAS) ---
   Future<void> startCustomUploadTest({
     required Function(double currentMbps, double progress) onProgress,
     required Function(double finalMbps) onDone,
@@ -164,55 +164,97 @@ class NetworkTestService {
     _isCancelled = false;
     final client = http.Client();
 
-    const int concurrentConnections = 2;
-    const int bytesPerConn = 5 * 1024 * 1024;
-    const int totalBytesTarget = bytesPerConn * concurrentConnections;
-    const int chunkSize = 64 * 1024;
+    const int testDurationSeconds = 12; // duração total do teste
+    const int warmupMs = 800; // descarta o início para estabilizar
+    const int initialConnections = 2;
+    const int maxConnections = 4; // pode abrir mais conexões na metade
 
-    List<int> bytesSentPerWorker = List.filled(concurrentConnections, 0);
+    final int totalDurationMs = testDurationSeconds * 1000;
     final stopwatch = Stopwatch()..start();
-    final List<Completer<void>> workers =
-        List.generate(concurrentConnections, (_) => Completer());
+
+    // Estado por conexão
+    List<int> bytesSentPerWorker = List.filled(maxConnections, 0);
+    List<int> chunkSizePerWorker =
+        List.filled(maxConnections, 64 * 1024); // começa com 64KB
+    List<Completer<void>> workers =
+        List.generate(maxConnections, (_) => Completer());
+
+    bool warmupDone = false;
+    int bytesAtWarmup = 0;
+    int timeAtWarmup = 0;
+    int startedWorkers = 0;
+
+    void adjustChunkSize(double currentMbps, int workerId) {
+      // Ajusta chunk size de forma simples baseada na taxa
+      int newSize;
+      if (currentMbps < 20) {
+        newSize = 32 * 1024;
+      } else if (currentMbps < 80) {
+        newSize = 64 * 1024;
+      } else if (currentMbps < 200) {
+        newSize = 128 * 1024;
+      } else {
+        newSize = 192 * 1024;
+      }
+      // Limita para não ficar grande demais
+      if (newSize > 256 * 1024) newSize = 256 * 1024;
+      chunkSizePerWorker[workerId] = newSize;
+    }
 
     void startWorker(int workerId) async {
       try {
         final url =
             Uri.parse('https://speed.cloudflare.com/__up?worker=$workerId');
-        List<List<int>> chunks = List.generate(
-            bytesPerConn ~/ chunkSize, (_) => List<int>.filled(chunkSize, 101));
-        final stream = Stream.fromIterable(chunks);
-
         final request = http.StreamedRequest('POST', url);
-        request.contentLength = bytesPerConn;
 
-        stream.transform(
-          StreamTransformer<List<int>, List<int>>.fromHandlers(
-            handleData: (data, sink) {
-              if (_isCancelled) {
-                sink.close();
-                return;
-              }
-              bytesSentPerWorker[workerId] += data.length;
-              sink.add(data);
-              int totalBytesNow = bytesSentPerWorker.reduce((a, b) => a + b);
-              final durationSeconds = stopwatch.elapsedMilliseconds / 1000.0;
-              if (durationSeconds > 0) {
-                double currentMbps =
-                    (totalBytesNow * 8 / durationSeconds) / 1000000.0;
-                double progress = totalBytesNow / totalBytesTarget;
-                if (progress > 1.0) progress = 1.0;
-                Future.microtask(() => onProgress(currentMbps, progress));
-              }
-            },
-          ),
-        ).listen(
-          (chunk) => request.sink.add(chunk),
-          onDone: () => request.sink.close(),
-          onError: (e) => request.sink.addError(e),
-          cancelOnError: true,
-        );
+        // Envia em paralelo: inicia o envio antes de finalizar o corpo
+        final responseFuture = client.send(request);
 
-        await client.send(request);
+        while (
+            !_isCancelled && stopwatch.elapsedMilliseconds < totalDurationMs) {
+          final chunkSize = chunkSizePerWorker[workerId];
+          final chunk = List<int>.filled(chunkSize, 101);
+          request.sink.add(chunk);
+          bytesSentPerWorker[workerId] += chunk.length;
+
+          final totalBytes =
+              bytesSentPerWorker.take(startedWorkers).reduce((a, b) => a + b);
+
+          // Marca warmup uma única vez
+          if (!warmupDone && stopwatch.elapsedMilliseconds >= warmupMs) {
+            warmupDone = true;
+            bytesAtWarmup = totalBytes;
+            timeAtWarmup = stopwatch.elapsedMilliseconds;
+          }
+
+          // Atualiza métricas após warmup
+          if (warmupDone) {
+            final elapsedAfterWarmupMs =
+                stopwatch.elapsedMilliseconds - timeAtWarmup;
+            if (elapsedAfterWarmupMs > 0) {
+              final bytesAfterWarmup = totalBytes - bytesAtWarmup;
+              final durationSeconds = elapsedAfterWarmupMs / 1000.0;
+              final currentMbps =
+                  (bytesAfterWarmup * 8 / durationSeconds) / 1000000.0;
+
+              // Ajusta chunk size deste worker baseado na taxa atual
+              adjustChunkSize(currentMbps, workerId);
+
+              double progress = stopwatch.elapsedMilliseconds / totalDurationMs;
+              if (progress > 1.0) progress = 1.0;
+              Future.microtask(() => onProgress(currentMbps, progress));
+            }
+          }
+
+          // Pequeno yield para não travar o event loop
+          await Future.delayed(const Duration(microseconds: 200));
+        }
+
+        // Fecha envio e aguarda resposta
+        await request.sink.close();
+        final response = await responseFuture;
+        await response.stream.drain();
+
         if (!workers[workerId].isCompleted) workers[workerId].complete();
       } catch (e) {
         if (kDebugMode) print("Erro worker $workerId: $e");
@@ -221,19 +263,52 @@ class NetworkTestService {
     }
 
     try {
-      if (kDebugMode) print("Iniciando Upload Turbo...");
-      for (int i = 0; i < concurrentConnections; i++) {
+      if (kDebugMode)
+        print("Iniciando Upload (duração fixa, conexões dinâmicas)...");
+
+      // Inicia conexões iniciais
+      for (int i = 0; i < initialConnections; i++) {
+        startedWorkers++;
         startWorker(i);
       }
-      await Future.wait(workers.map((c) => c.future));
+
+      // Em metade do tempo, abre conexões extras (até o máximo)
+      while (stopwatch.elapsedMilliseconds < totalDurationMs && !_isCancelled) {
+        final elapsed = stopwatch.elapsedMilliseconds;
+
+        if (elapsed >= totalDurationMs / 2 && startedWorkers < maxConnections) {
+          startedWorkers++;
+          startWorker(startedWorkers - 1);
+          if (kDebugMode)
+            print("Upload: adicionando conexão ${startedWorkers}");
+        }
+
+        // Intervalo curto para reavaliar
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
+
+      // Espera todos finalizarem (ou serem cancelados)
+      await Future.wait(workers.take(startedWorkers).map((c) => c.future));
       stopwatch.stop();
 
-      int totalBytesFinal = bytesSentPerWorker.reduce((a, b) => a + b);
-      final durationSeconds = stopwatch.elapsedMilliseconds / 1000.0;
-      double finalMbps = (totalBytesFinal * 8 / durationSeconds) / 1000000.0;
-      if (kDebugMode) {
-        print("Upload Finalizado: ${finalMbps.toStringAsFixed(2)} Mbps");
+      if (!warmupDone) {
+        onError("Warmup incompleto");
+        return;
       }
+
+      final totalBytesFinal =
+          bytesSentPerWorker.take(startedWorkers).reduce((a, b) => a + b);
+      final bytesAfterWarmup = totalBytesFinal - bytesAtWarmup;
+      final timeAfterWarmupSeconds =
+          (stopwatch.elapsedMilliseconds - timeAtWarmup) / 1000.0;
+
+      if (timeAfterWarmupSeconds <= 0 || bytesAfterWarmup <= 0) {
+        onError("Nenhuma medição válida");
+        return;
+      }
+
+      final finalMbps =
+          (bytesAfterWarmup * 8 / timeAfterWarmupSeconds) / 1000000.0;
       onDone(finalMbps);
     } catch (e) {
       if (!_isCancelled) onError("Erro Upload: $e");
