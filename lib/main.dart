@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:speed_test_poc/services/network_test_service.dart';
 
@@ -27,11 +28,19 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   String _connectionName = "Verificando...";
   IconData _connectionIcon = Icons.help_outline;
   Color _connectionColor = Colors.grey;
+  bool _hasConnection = true; // Indica se há conexão disponível
+  Timer? _connectionCheckTimer; // Timer para verificar conexão automaticamente
 
   @override
   void initState() {
     super.initState();
     _checkConnectionType(); // Verifica ao abrir a tela
+  }
+
+  @override
+  void dispose() {
+    _connectionCheckTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _checkConnectionType() async {
@@ -44,22 +53,51 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
         case 0: // Ethernet
           _connectionIcon = Icons.settings_ethernet;
           _connectionColor = Colors.blue[800]!;
+          _hasConnection = true;
           break;
         case 1: // Wifi
           _connectionIcon = Icons.wifi;
           _connectionColor = Colors.blueAccent;
+          _hasConnection = true;
           break;
         case 2: // Mobile
           _connectionIcon = Icons.signal_cellular_alt;
           _connectionColor = Colors.orange;
+          _hasConnection = true;
           break;
         case 3: // None
           _connectionIcon = Icons.signal_wifi_off;
           _connectionColor = Colors.red;
+          _hasConnection = false;
+          break;
+        case 4: // Bluetooth
+          _connectionIcon = Icons.bluetooth;
+          _connectionColor = Colors.indigo;
+          _hasConnection = true;
           break;
         default:
           _connectionIcon = Icons.help_outline;
           _connectionColor = Colors.grey;
+          _hasConnection = false;
+      }
+
+      // Atualiza o status baseado na conexão
+      if (!_isTesting) {
+        _status =
+            _hasConnection ? "Pronto para iniciar" : "Aguardando conexão...";
+      }
+
+      // Gerencia o Timer de verificação automática
+      if (!_hasConnection) {
+        // Sem conexão: inicia Timer para verificar a cada 5 segundos
+        _connectionCheckTimer?.cancel();
+        _connectionCheckTimer =
+            Timer.periodic(const Duration(seconds: 5), (timer) {
+          _checkConnectionType();
+        });
+      } else {
+        // Com conexão: cancela o Timer
+        _connectionCheckTimer?.cancel();
       }
     });
   }
@@ -163,28 +201,28 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
               elevation: 4,
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(15)),
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(25),
+              child: Padding(
+                padding: const EdgeInsets.all(18),
                 child: Column(
                   children: [
-                    if (_isTesting)
-                      const Icon(Icons.speed,
-                          size: 60, color: Colors.blueAccent)
-                    else
-                      Icon(Icons.check_circle_outline,
-                          size: 60, color: Colors.grey[400]),
-
-                    const SizedBox(height: 15),
-
-                    Text(_status,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 18, fontWeight: FontWeight.bold)),
-
-                    const SizedBox(height: 15),
-
-                    const SizedBox(height: 12),
+                    // Ícone e Status em Row
+                    Row(
+                      children: [
+                        if (_isTesting)
+                          const Icon(Icons.speed,
+                              size: 40, color: Colors.blueAccent)
+                        else
+                          Icon(Icons.check_circle_outline,
+                              size: 40, color: Colors.grey[400]),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(_status,
+                              style: const TextStyle(
+                                  fontSize: 16, fontWeight: FontWeight.bold)),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
 
                     // Barra de Progresso
                     LinearProgressIndicator(
@@ -235,14 +273,15 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
               width: double.infinity,
               height: 55,
               child: ElevatedButton(
-                onPressed: _isTesting ? null : _runTest,
+                onPressed: (_isTesting || !_hasConnection) ? null : _runTest,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.blueAccent,
+                  disabledBackgroundColor: Colors.grey[400],
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10)),
                 ),
-                child: const Text("INICIAR TESTE OFICIAL",
-                    style: TextStyle(color: Colors.white, fontSize: 16)),
+                child: Text(_hasConnection ? "INICIAR TESTE" : "SEM CONEXÃO",
+                    style: const TextStyle(color: Colors.white, fontSize: 16)),
               ),
             ),
           ],

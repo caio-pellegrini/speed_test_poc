@@ -25,20 +25,22 @@ class NetworkTestService {
       final List<ConnectivityResult> results =
           await _connectivity.checkConnectivity();
 
-      // Lógica de prioridade do Android: Ethernet > Wifi > Mobile
+      // Lógica de prioridade do Android: Ethernet > Wifi > Mobile > Bluetooth
       if (results.contains(ConnectivityResult.ethernet)) {
         return {'type': 'Cabo (Ethernet)', 'icon': 0}; // 0 = Icone Cabo
       } else if (results.contains(ConnectivityResult.wifi)) {
         return {'type': 'Wi-Fi', 'icon': 1}; // 1 = Icone Wifi
       } else if (results.contains(ConnectivityResult.mobile)) {
         return {'type': 'Dados Móveis (4G/5G)', 'icon': 2}; // 2 = Icone Celular
+      } else if (results.contains(ConnectivityResult.bluetooth)) {
+        return {'type': 'Bluetooth', 'icon': 4}; // 4 = Icone Bluetooth
       } else if (results.contains(ConnectivityResult.none)) {
         return {'type': 'Sem Conexão', 'icon': 3};
       } else {
-        return {'type': 'Outro', 'icon': 4};
+        return {'type': 'Outro', 'icon': 5};
       }
     } catch (e) {
-      return {'type': 'Desconhecido', 'icon': 4};
+      return {'type': 'Desconhecido', 'icon': 5};
     }
   }
 
