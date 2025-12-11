@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:dart_ping/dart_ping.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 
 class NetworkTestService {
   // Singleton
@@ -16,7 +17,58 @@ class NetworkTestService {
     _isCancelled = true;
   }
 
-  // --- 1. LATÊNCIA (PING) ---
+  // --- 0. DETECÇÃO DE TIPO DE CONECTIVIDADE ---
+  /// Retorna o tipo de conexão ativa do dispositivo
+  /// Retorna: "Ethernet", "WiFi", "Dados Móveis", "Bluetooth" ou "Desconectado"
+  Future<String> getActiveConnectionType() async {
+    try {
+      final connectivity = Connectivity();
+      final result = await connectivity.checkConnectivity();
+
+      if (result.isEmpty) {
+        return "Desconectado";
+      }
+
+      // Se houver múltiplas conexões, retorna a de maior prioridade
+      // Ordem de prioridade: Ethernet > WiFi > Dados Móveis > Bluetooth
+      if (result.contains(ConnectivityResult.ethernet)) {
+        return "Ethernet";
+      } else if (result.contains(ConnectivityResult.wifi)) {
+        return "WiFi";
+      } else if (result.contains(ConnectivityResult.mobile)) {
+        return "Dados Móveis";
+      } else if (result.contains(ConnectivityResult.bluetooth)) {
+        return "Bluetooth";
+      } else {
+        return "Desconectado";
+      }
+    } catch (e) {
+      if (kDebugMode) print("Erro ao detectar conectividade: $e");
+      return "Erro";
+    }
+  }
+
+  /// Stream que monitora mudanças de conectividade em tempo real
+  Stream<String> get connectionTypeStream {
+    final connectivity = Connectivity();
+    return connectivity.onConnectivityChanged.map((result) {
+      if (result.isEmpty) {
+        return "Desconectado";
+      }
+      if (result.contains(ConnectivityResult.ethernet)) {
+        return "Ethernet";
+      } else if (result.contains(ConnectivityResult.wifi)) {
+        return "WiFi";
+      } else if (result.contains(ConnectivityResult.mobile)) {
+        return "Dados Móveis";
+      } else if (result.contains(ConnectivityResult.bluetooth)) {
+        return "Bluetooth";
+      } else {
+        return "Desconectado";
+      }
+    }).distinct(); // Evita emitir eventos duplicados
+  }
+
   Future<int> testLatency({String host = '8.8.8.8'}) async {
     _isCancelled = false;
     // Tenta pingar o Cloudflare DNS (1.1.1.1) ou Google (8.8.8.8)

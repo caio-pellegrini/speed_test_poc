@@ -22,6 +22,20 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   String _status = "Pronto para iniciar";
   double _progress = 0; // 0.0 a 100.0 para exibição
   bool _isTesting = false;
+  String _connectionType = "Verificando...";
+
+  @override
+  void initState() {
+    super.initState();
+    _checkConnectionType();
+  }
+
+  Future<void> _checkConnectionType() async {
+    final connectionType = await _service.getActiveConnectionType();
+    setState(() {
+      _connectionType = connectionType;
+    });
+  }
 
   Future<void> _runTest() async {
     setState(() {
@@ -31,6 +45,15 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _uploadRate = 0;
       _latency = 0;
       _progress = 0;
+    });
+
+    // Monitora mudanças de conexão durante o teste
+    final connectionSubscription = _service.connectionTypeStream.listen((type) {
+      if (mounted) {
+        setState(() {
+          _connectionType = type;
+        });
+      }
     });
 
     // 1. Executa Ping
@@ -71,8 +94,12 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
           _status = "Erro Download: $msg";
           _isTesting = false;
         });
+        connectionSubscription.cancel();
       },
     );
+
+    // Cancela o stream ao final do teste
+    connectionSubscription.cancel();
   }
 
   void _runUploadPhase() {
@@ -179,11 +206,8 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                       "Upload", _uploadRate, Icons.upload, Colors.orange),
                   _buildMetricInfo("Latência", "$_latency ms",
                       Icons.network_check, Colors.purple),
-                  _buildMetricInfo(
-                      "VPN",
-                      _latency > 0 && _latency < 100 ? "Estável" : "Verificar",
-                      Icons.vpn_lock,
-                      Colors.blueGrey),
+                  _buildMetricInfo("Conexão", _connectionType, Icons.cloud_done,
+                      Colors.teal),
                 ],
               ),
             ),
