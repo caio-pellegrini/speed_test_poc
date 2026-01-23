@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:dart_ping/dart_ping.dart';
-import 'package:connectivity_plus/connectivity_plus.dart'; // <--- Importe aqui
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter_speed_test_plus/flutter_speed_test_plus.dart';
 
 class NetworkTestService {
   // Singleton
@@ -10,13 +10,60 @@ class NetworkTestService {
   factory NetworkTestService() => _instance;
   NetworkTestService._internal();
 
-  final Connectivity _connectivity = Connectivity(); // Instância da lib
+  final Connectivity _connectivity = Connectivity();
+  FlutterInternetSpeedTest? _speedTest;
 
   // Controle de cancelamento
   bool _isCancelled = false;
+  bool _isTestRunning = false;
+
+  // Cria uma nova instância do speed test antes de cada teste
+  // Isso evita problemas com estado corrompido de testes anteriores
+  FlutterInternetSpeedTest _getSpeedTestInstance() {
+    // Cancela e descarta instância anterior se existir
+    if (_speedTest != null && _isTestRunning) {
+      try {
+        _speedTest!.cancelTest();
+      } catch (e) {
+        if (kDebugMode) print("⚠️  Erro ao cancelar teste anterior: $e");
+      }
+    }
+    
+    // Cria nova instância
+    _speedTest = FlutterInternetSpeedTest()..enableLog();
+    return _speedTest!;
+  }
 
   void cancelTests() {
     _isCancelled = true;
+    _isTestRunning = false;
+    if (_speedTest != null) {
+      try {
+        _speedTest!.cancelTest();
+      } catch (e) {
+        if (kDebugMode) print("⚠️  Erro ao cancelar: $e");
+      }
+    }
+  }
+
+  // --- Diagnóstico: Verificar conectividade básica ---
+  Future<bool> checkBasicConnectivity() async {
+    try {
+      final result = await _connectivity.checkConnectivity();
+      final hasConnection = result.contains(ConnectivityResult.wifi) ||
+          result.contains(ConnectivityResult.mobile) ||
+          result.contains(ConnectivityResult.ethernet);
+
+      if (kDebugMode) {
+        print(
+            "📡 Conectividade: ${result.toString()} (Tem conexão: $hasConnection)");
+      }
+
+      return hasConnection;
+    } catch (e) {
+      if (kDebugMode) print("❌ Erro ao verificar conectividade: $e");
+      return false;
+    }
   }
 
   // --- 0. NOVO: VERIFICAR TIPO DE CONEXÃO ---
@@ -68,252 +115,155 @@ class NetworkTestService {
     return (totalTime / successCount).round();
   }
 
-  // --- 2. DOWNLOAD ENGINE (MULTI-THREAD) ---
-  Future<void> startCustomDownloadTest({
-    required Function(double currentMbps, double progress) onProgress,
-    required Function(double finalMbps) onDone,
+  // --- 2. SPEED TEST COMPLETO (Download + Upload usando Fast.com API) ---
+  Future<void> startSpeedTest({
+    required Function(double downloadMbps, double uploadMbps, double progress,
+            bool isDownload)
+        onProgress,
+    required Function(double finalDownloadMbps, double finalUploadMbps)
+        onCompleted,
+    required Function() onServerSelectionInProgress,
+    required Function(String? ip) onServerSelectionDone,
     required Function(String) onError,
   }) async {
-    _isCancelled = false;
-    final client = http.Client();
-
-    const int concurrentConnections = 3;
-    const int bytesPerConnection = 10000000;
-    const int totalBytesTarget = bytesPerConnection * concurrentConnections;
-
-    List<int> bytesReceivedPerWorker = List.filled(concurrentConnections, 0);
-    final stopwatch = Stopwatch()..start();
-
-    final List<Completer<void>> workers =
-        List.generate(concurrentConnections, (_) => Completer());
-
-    void startWorker(int workerId) async {
-      try {
-        final url = Uri.parse(
-            'https://speed.cloudflare.com/__down?bytes=$bytesPerConnection&worker=$workerId');
-        final request = http.Request('GET', url);
-        final response = await client.send(request);
-
-        if (response.statusCode != 200) {
-          throw Exception("HTTP ${response.statusCode}");
-        }
-
-        response.stream.listen(
-          (chunk) {
-            if (_isCancelled) return;
-            bytesReceivedPerWorker[workerId] =
-                bytesReceivedPerWorker[workerId] + chunk.length;
-
-            int totalBytesNow = bytesReceivedPerWorker.reduce((a, b) => a + b);
-
-            final durationSeconds = stopwatch.elapsedMilliseconds / 1000.0;
-            if (durationSeconds > 0) {
-              double currentMbps =
-                  (totalBytesNow * 8 / durationSeconds) / 1000000.0;
-              double progress = totalBytesNow / totalBytesTarget;
-              if (progress > 1.0) progress = 1.0;
-              Future.microtask(() => onProgress(currentMbps, progress));
-            }
-          },
-          onDone: () {
-            if (!workers[workerId].isCompleted) workers[workerId].complete();
-          },
-          onError: (e) {
-            if (!workers[workerId].isCompleted) {
-              workers[workerId].completeError(e);
-            }
-          },
-          cancelOnError: true,
-        );
-      } catch (e) {
-        if (!workers[workerId].isCompleted) workers[workerId].completeError(e);
-      }
+    // Se já há um teste rodando, não permite iniciar outro
+    if (_isTestRunning) {
+      if (kDebugMode) print("⚠️  Já existe um teste em execução");
+      onError("❌ Já existe um teste em execução. Aguarde ou cancele o teste atual.");
+      return;
     }
 
-    try {
-      if (kDebugMode) print("Iniciando Download Turbo...");
-      for (int i = 0; i < concurrentConnections; i++) {
-        startWorker(i);
-      }
-      await Future.wait(workers.map((c) => c.future));
-      stopwatch.stop();
-      client.close();
+    _isCancelled = false;
+    _isTestRunning = true;
 
+    try {
+      // Primeiro, verificar conectividade básica
+      final hasConnection = await checkBasicConnectivity();
+      if (!hasConnection) {
+        _isTestRunning = false;
+        onError("❌ Sem conexão de internet disponível");
+        return;
+      }
+
+      // Pequeno delay para garantir que recursos de rede estejam disponíveis
+      // Isso ajuda a evitar conflitos com testes anteriores ou outras operações
+      await Future.delayed(const Duration(milliseconds: 500));
+
+      if (kDebugMode) print("🚀 Iniciando Speed Test com Fast.com API...");
+
+      // Cria nova instância antes de cada teste para evitar estado corrompido
+      final speedTest = _getSpeedTestInstance();
+
+      await speedTest.startTesting(
+        useFastApi: true,
+        onProgress: (percent, data) {
+          if (_isCancelled) return;
+
+          bool isDownload = data.type == TestType.download;
+          double currentRate;
+
+          if (isDownload) {
+            // Multiplica por 2 para download (como no exemplo)
+            currentRate = data.transferRate * 2.0;
+            if (kDebugMode) {
+              print(
+                  "⬇️  Download: ${currentRate.toStringAsFixed(2)} Mbps (${percent.toStringAsFixed(0)}%)");
+            }
+          } else {
+            currentRate = data.transferRate;
+            if (kDebugMode) {
+              print(
+                  "⬆️  Upload: ${currentRate.toStringAsFixed(2)} Mbps (${percent.toStringAsFixed(0)}%)");
+            }
+          }
+
+          double progressValue = percent / 100.0;
+
+          if (isDownload) {
+            onProgress(currentRate, 0, progressValue, true);
+          } else {
+            onProgress(0, currentRate, progressValue, false);
+          }
+        },
+        onCompleted: (download, upload) {
+          if (_isCancelled) {
+            _isTestRunning = false;
+            return;
+          }
+
+          _isTestRunning = false;
+
+          double finalDownloadMbps = download.transferRate * 2.0;
+          double finalUploadMbps = upload.transferRate;
+
+          if (kDebugMode) {
+            print(
+                "✅ Teste Completo - Download: ${finalDownloadMbps.toStringAsFixed(2)} Mbps, Upload: ${finalUploadMbps.toStringAsFixed(2)} Mbps");
+          }
+
+          onCompleted(finalDownloadMbps, finalUploadMbps);
+        },
+        onDefaultServerSelectionInProgress: () {
+          if (kDebugMode) print("🔍 Selecionando servidor Fast.com...");
+          onServerSelectionInProgress();
+        },
+        onDefaultServerSelectionDone: (client) {
+          if (kDebugMode) {
+            print("✅ Servidor selecionado");
+            print("   📍 IP: ${client?.ip ?? 'desconhecido'}");
+          }
+          onServerSelectionDone(client?.ip);
+        },
+        onError: (errorMessage, speedTestError) {
+          _isTestRunning = false;
+          
+          if (!_isCancelled) {
+            if (kDebugMode) {
+              print("❌ Erro Speed Test: $errorMessage");
+              print("   📋 Tipo de erro: $speedTestError");
+              
+              // Tratamento específico para INVALID_HTTP_RESPONSE
+              if (errorMessage.contains("INVALID_HTTP_RESPONSE") || 
+                  errorMessage.contains("invalid_http_response")) {
+                print("   🔍 Erro INVALID_HTTP_RESPONSE detectado");
+                print("   💡 Possíveis causas:");
+                print("      - Servidor Fast.com retornou resposta inválida");
+                print("      - Problema de rede/conectividade");
+                print("      - Timeout na conexão");
+                print("      - Estado corrompido do teste anterior");
+                print("   💡 Solução: Tentar novamente após alguns segundos");
+              }
+              
+              print(
+                  "   💡 Dica: Verifique sua conexão de internet e tente novamente");
+            }
+            
+            String errorMsg = "❌ $errorMessage";
+            if (errorMessage.contains("INVALID_HTTP_RESPONSE") || 
+                errorMessage.contains("invalid_http_response")) {
+              errorMsg += "\n💡 Erro de resposta HTTP. Tente novamente em alguns segundos.";
+            } else {
+              errorMsg += "\n💡 Verifique sua conexão e tente novamente";
+            }
+            
+            onError(errorMsg);
+          }
+        },
+        onCancel: () {
+          _isTestRunning = false;
+          if (kDebugMode) print("⚠️  Speed Test cancelado pelo usuário");
+        },
+      );
+    } catch (e, stackTrace) {
+      _isTestRunning = false;
+      
       if (!_isCancelled) {
-        int totalBytesFinal = bytesReceivedPerWorker.reduce((a, b) => a + b);
-        final durationSeconds = stopwatch.elapsedMilliseconds / 1000.0;
-        double finalMbps = (totalBytesFinal * 8 / durationSeconds) / 1000000.0;
         if (kDebugMode) {
-          print("Download Finalizado: ${finalMbps.toStringAsFixed(2)} Mbps");
+          print("❌ Exceção no Speed Test: $e");
+          print("   📋 Stack: $stackTrace");
         }
-        onDone(finalMbps);
+        onError("Erro: $e\nVerifique sua conexão de internet");
       }
-    } catch (e) {
-      if (!_isCancelled) onError("Erro Conexão: $e");
-    } finally {
-      client.close();
-    }
-  }
-
-  // --- 3. UPLOAD ENGINE (DURAÇÃO FIXA, CONEXÕES DINÂMICAS) ---
-  Future<void> startCustomUploadTest({
-    required Function(double currentMbps, double progress) onProgress,
-    required Function(double finalMbps) onDone,
-    required Function(String) onError,
-  }) async {
-    _isCancelled = false;
-    final client = http.Client();
-
-    const int testDurationSeconds = 12; // duração total do teste
-    const int warmupMs = 800; // descarta o início para estabilizar
-    const int initialConnections = 2;
-    const int maxConnections = 4; // pode abrir mais conexões na metade
-
-    final int totalDurationMs = testDurationSeconds * 1000;
-    final stopwatch = Stopwatch()..start();
-
-    // Estado por conexão
-    List<int> bytesSentPerWorker = List.filled(maxConnections, 0);
-    List<int> chunkSizePerWorker =
-        List.filled(maxConnections, 64 * 1024); // começa com 64KB
-    List<Completer<void>> workers =
-        List.generate(maxConnections, (_) => Completer());
-
-    bool warmupDone = false;
-    int bytesAtWarmup = 0;
-    int timeAtWarmup = 0;
-    int startedWorkers = 0;
-
-    void adjustChunkSize(double currentMbps, int workerId) {
-      // Ajusta chunk size de forma simples baseada na taxa
-      int newSize;
-      if (currentMbps < 20) {
-        newSize = 32 * 1024;
-      } else if (currentMbps < 80) {
-        newSize = 64 * 1024;
-      } else if (currentMbps < 200) {
-        newSize = 128 * 1024;
-      } else {
-        newSize = 192 * 1024;
-      }
-      // Limita para não ficar grande demais
-      if (newSize > 256 * 1024) newSize = 256 * 1024;
-      chunkSizePerWorker[workerId] = newSize;
-    }
-
-    void startWorker(int workerId) async {
-      try {
-        final url =
-            Uri.parse('https://speed.cloudflare.com/__up?worker=$workerId');
-        final request = http.StreamedRequest('POST', url);
-
-        // Envia em paralelo: inicia o envio antes de finalizar o corpo
-        final responseFuture = client.send(request);
-
-        while (
-            !_isCancelled && stopwatch.elapsedMilliseconds < totalDurationMs) {
-          final chunkSize = chunkSizePerWorker[workerId];
-          final chunk = List<int>.filled(chunkSize, 101);
-          request.sink.add(chunk);
-          bytesSentPerWorker[workerId] += chunk.length;
-
-          final totalBytes =
-              bytesSentPerWorker.take(startedWorkers).reduce((a, b) => a + b);
-
-          // Marca warmup uma única vez
-          if (!warmupDone && stopwatch.elapsedMilliseconds >= warmupMs) {
-            warmupDone = true;
-            bytesAtWarmup = totalBytes;
-            timeAtWarmup = stopwatch.elapsedMilliseconds;
-          }
-
-          // Atualiza métricas após warmup
-          if (warmupDone) {
-            final elapsedAfterWarmupMs =
-                stopwatch.elapsedMilliseconds - timeAtWarmup;
-            if (elapsedAfterWarmupMs > 0) {
-              final bytesAfterWarmup = totalBytes - bytesAtWarmup;
-              final durationSeconds = elapsedAfterWarmupMs / 1000.0;
-              final currentMbps =
-                  (bytesAfterWarmup * 8 / durationSeconds) / 1000000.0;
-
-              // Ajusta chunk size deste worker baseado na taxa atual
-              adjustChunkSize(currentMbps, workerId);
-
-              double progress = stopwatch.elapsedMilliseconds / totalDurationMs;
-              if (progress > 1.0) progress = 1.0;
-              Future.microtask(() => onProgress(currentMbps, progress));
-            }
-          }
-
-          // Pequeno yield para não travar o event loop
-          await Future.delayed(const Duration(microseconds: 200));
-        }
-
-        // Fecha envio e aguarda resposta
-        await request.sink.close();
-        final response = await responseFuture;
-        await response.stream.drain();
-
-        if (!workers[workerId].isCompleted) workers[workerId].complete();
-      } catch (e) {
-        if (kDebugMode) print("Erro worker $workerId: $e");
-        if (!workers[workerId].isCompleted) workers[workerId].completeError(e);
-      }
-    }
-
-    try {
-      if (kDebugMode)
-        print("Iniciando Upload (duração fixa, conexões dinâmicas)...");
-
-      // Inicia conexões iniciais
-      for (int i = 0; i < initialConnections; i++) {
-        startedWorkers++;
-        startWorker(i);
-      }
-
-      // Em metade do tempo, abre conexões extras (até o máximo)
-      while (stopwatch.elapsedMilliseconds < totalDurationMs && !_isCancelled) {
-        final elapsed = stopwatch.elapsedMilliseconds;
-
-        if (elapsed >= totalDurationMs / 2 && startedWorkers < maxConnections) {
-          startedWorkers++;
-          startWorker(startedWorkers - 1);
-          if (kDebugMode)
-            print("Upload: adicionando conexão ${startedWorkers}");
-        }
-
-        // Intervalo curto para reavaliar
-        await Future.delayed(const Duration(milliseconds: 200));
-      }
-
-      // Espera todos finalizarem (ou serem cancelados)
-      await Future.wait(workers.take(startedWorkers).map((c) => c.future));
-      stopwatch.stop();
-
-      if (!warmupDone) {
-        onError("Warmup incompleto");
-        return;
-      }
-
-      final totalBytesFinal =
-          bytesSentPerWorker.take(startedWorkers).reduce((a, b) => a + b);
-      final bytesAfterWarmup = totalBytesFinal - bytesAtWarmup;
-      final timeAfterWarmupSeconds =
-          (stopwatch.elapsedMilliseconds - timeAtWarmup) / 1000.0;
-
-      if (timeAfterWarmupSeconds <= 0 || bytesAfterWarmup <= 0) {
-        onError("Nenhuma medição válida");
-        return;
-      }
-
-      final finalMbps =
-          (bytesAfterWarmup * 8 / timeAfterWarmupSeconds) / 1000000.0;
-      onDone(finalMbps);
-    } catch (e) {
-      if (!_isCancelled) onError("Erro Upload: $e");
-    } finally {
-      client.close();
     }
   }
 }

@@ -23,6 +23,8 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   String _status = "Pronto para iniciar";
   double _progress = 0; // 0.0 a 100.0
   bool _isTesting = false;
+  String? _serverIp; // IP do servidor Fast.com selecionado
+  bool _isServerSelectionInProgress = false;
 
   // Estado da Conexão
   String _connectionName = "Verificando...";
@@ -113,6 +115,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _uploadRate = 0;
       _latency = 0;
       _progress = 0;
+      _serverIp = null;
     });
 
     // 1. Executa Ping
@@ -120,65 +123,56 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       final latencyResult = await _service.testLatency();
       setState(() {
         _latency = latencyResult;
-        _status = "Iniciando Download (Cloudflare)...";
+        _status = "Selecionando servidor Fast.com...";
       });
     } catch (e) {
       setState(() => _status = "Erro Latência: $e");
     }
 
-    // 2. Executa Download
-    await _service.startCustomDownloadTest(
-      onProgress: (mbps, percent) {
-        setState(() {
-          _downloadRate = mbps;
-          _progress = percent * 100;
-          _status = "Baixando: ${(_progress).toStringAsFixed(0)}%";
-        });
-      },
-      onDone: (finalMbps) async {
-        setState(() {
-          _downloadRate = finalMbps;
-          _status = "Preparando Upload...";
-          _progress = 0;
-        });
-        await Future.delayed(const Duration(milliseconds: 500));
-        _runUploadPhase();
-      },
-      onError: (msg) {
-        setState(() {
-          _status = "Erro Download: $msg";
-          _isTesting = false;
-        });
-      },
-    );
-  }
+    // Pequeno delay entre ping e speed test para evitar conflitos de rede
+    await Future.delayed(const Duration(milliseconds: 300));
 
-  void _runUploadPhase() {
-    setState(() {
-      _status = "Iniciando Upload...";
-    });
-
-    // 3. Executa Upload
-    _service.startCustomUploadTest(
-      onProgress: (mbps, percent) {
+    // 2. Executa Speed Test completo (Download + Upload)
+    await _service.startSpeedTest(
+      onProgress: (downloadMbps, uploadMbps, percent, isDownload) {
         setState(() {
-          _uploadRate = mbps;
+          if (isDownload) {
+            _downloadRate = downloadMbps;
+            _status = "Baixando: ${(percent * 100).toStringAsFixed(0)}%";
+          } else {
+            _uploadRate = uploadMbps;
+            _status = "Enviando: ${(percent * 100).toStringAsFixed(0)}%";
+          }
           _progress = percent * 100;
-          _status = "Enviando: ${(_progress).toStringAsFixed(0)}%";
         });
       },
-      onDone: (finalMbps) {
+      onCompleted: (finalDownloadMbps, finalUploadMbps) {
         setState(() {
-          _uploadRate = finalMbps;
+          _downloadRate = finalDownloadMbps;
+          _uploadRate = finalUploadMbps;
           _status = "Diagnóstico Completo";
           _isTesting = false;
           _progress = 100;
         });
       },
+      onServerSelectionInProgress: () {
+        setState(() {
+          _isServerSelectionInProgress = true;
+          _status = "Selecionando servidor Fast.com...";
+        });
+      },
+      onServerSelectionDone: (ip) {
+        setState(() {
+          _isServerSelectionInProgress = false;
+          _serverIp = ip;
+          _status = "Iniciando Download (Fast.com)...";
+        });
+      },
       onError: (msg) {
         setState(() {
-          _status = "Erro Upload: $msg";
+          _status = "Erro: $msg";
           _isTesting = false;
+          _isServerSelectionInProgress = false;
         });
       },
     );
@@ -243,6 +237,9 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
             const SizedBox(height: 20),
 
             _buildConnectionCard(),
+            const SizedBox(height: 15),
+
+            _buildServerIpCard(),
             const SizedBox(height: 20),
 
             // Grid de Resultados
@@ -301,7 +298,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
             Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: _connectionColor.withValues(alpha: 0.12),
+                color: _connectionColor.withOpacity(0.12),
                 shape: BoxShape.circle,
               ),
               child: Icon(_connectionIcon, color: _connectionColor, size: 22),
@@ -335,6 +332,55 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
               onPressed: _isTesting ? null : _checkConnectionType,
               icon: Icon(Icons.refresh, color: Colors.grey[600]),
               tooltip: "Atualizar conexão",
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildServerIpCard() {
+    return Card(
+      elevation: 3,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.blue.withOpacity(0.12),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(Icons.language, color: Colors.blue, size: 22),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    "Endereço IP",
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.grey[600],
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _isServerSelectionInProgress
+                        ? "Selecionando servidor..."
+                        : (_serverIp ?? "--"),
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.blue,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
